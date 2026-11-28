@@ -9,7 +9,7 @@
 
 | Módulo | Motor / Backend | Endpoint REST | Descripción |
 | :--- | :--- | :--- | :--- |
-| **STT** | Sherpa-ONNX / Whisper-Base | `POST /v1/audio/transcriptions`<br/>`POST /stt` | Transcripción de audio OpenAI-compatible en $<150\text{ ms}$. |
+| **STT** | Sherpa-ONNX / Whisper-Base | `POST /v1/audio/transcriptions`<br/>`POST /v1/audio/transcribe-json`<br/>`POST /stt` | Transcripción OpenAI-compatible con `SENSORY_CPU_THREADS` configurable, chunking automático por pausas para audios $>28\text{ s}$ (límite de seguridad $90\text{ s}$, HTTP `413`) y preprocesamiento fuera del event loop. |
 | **TTS** | Kokoro ONNX / Piper ONNX | `POST /v1/audio/speech`<br/>`POST /tts`<br/>`GET /v1/audio/voices` | Síntesis neural local con voice blending, OLA pitch shift y soft-limiting. |
 | **Visión** | Qwen2-VL / RapidOCR UI Grounding | `POST /v1/vision/inspect`<br/>`POST /v1/vision/locate-ui` | Inspección visual de capturas y localización de elementos de interfaz. |
 | **OCR** | RapidOCR (ONNX Runtime) | `POST /v1/ocr/image`<br/>`POST /v1/ocr/base64` | Extracción de texto y bounding boxes `[xmin, ymin, xmax, ymax]` en $<30\text{ ms}$. |

@@ -35,6 +35,13 @@ DEFAULT_ENCODER = os.path.join(DEFAULT_WHISPER_DIR, "base-encoder.int8.onnx")
 DEFAULT_DECODER = os.path.join(DEFAULT_WHISPER_DIR, "base-decoder.int8.onnx")
 DEFAULT_TOKENS = os.path.join(DEFAULT_WHISPER_DIR, "base-tokens.txt")
 
+MAX_SINGLE_PASS_SECONDS = 28.0
+CHUNK_SEARCH_START_SECONDS = 22.0
+CHUNK_FRAME_SECONDS = 0.02
+CHUNK_PAUSE_RMS_THRESHOLD = 0.02
+CHUNK_OVERLAP_SECONDS = 0.5
+SILENCE_RMS_FLOOR = 0.003
+
 
 def _apply_domain_lexicon_corrections(text: str) -> str:
     """Correct frequent Spanish phonetic misspellings of the companion name 'Rylai'."""
@@ -121,14 +128,87 @@ class SherpaWhisperAdapter(ISpeechToTextEngine):
         """Return True if recognizer is loaded and ready for transcription."""
         return self._recognizer is not None
 
+    @staticmethod
+    def _preprocess_audio(
+        audio_bytes: bytes, sample_rate: int
+    ) -> tuple[np.ndarray, int, float]:
+        """Convert raw 16-bit PCM to normalized float32 @ 16 kHz outside the decode lock."""
+        if len(audio_bytes) % 2 != 0:
+            audio_bytes = audio_bytes[:-1]
+        if not audio_bytes:
+            return np.empty(0, dtype=np.float32), sample_rate, 0.0
+
+        samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        raw_duration_ms = (
+            (len(samples) / float(sample_rate)) * 1000.0 if sample_rate > 0 else 0.0
+        )
+
+        target_sample_rate = sample_rate
+        if sample_rate != 16000 and sample_rate > 0 and len(samples) > 0:
+            target_len = max(1, int(round(len(samples) * 16000.0 / float(sample_rate))))
+            orig_idx = np.linspace(0.0, len(samples) - 1, target_len, dtype=np.float32)
+            samples = np.interp(
+                orig_idx, np.arange(len(samples), dtype=np.float32), samples
+            ).astype(np.float32)
+            target_sample_rate = 16000
+
+        if len(samples) > 0:
+            samples = samples - float(np.mean(samples))
+            peak = float(np.max(np.abs(samples)))
+            if 0.015 <= peak < 0.85:
+                samples = (samples * (0.89 / peak)).astype(np.float32)
+
+        return samples, target_sample_rate, raw_duration_ms
+
+    @staticmethod
+    def _split_audio_chunks(samples: np.ndarray, sample_rate: int) -> list[np.ndarray]:
+        """Split audio longer than 28s into <=28s chunks, preferring low-RMS pauses in [22s, 28s]."""
+        max_chunk = int(MAX_SINGLE_PASS_SECONDS * sample_rate)
+        if sample_rate <= 0 or len(samples) <= max_chunk:
+            return [samples]
+
+        min_search = int(CHUNK_SEARCH_START_SECONDS * sample_rate)
+        frame_len = max(1, int(CHUNK_FRAME_SECONDS * sample_rate))
+        overlap = int(CHUNK_OVERLAP_SECONDS * sample_rate)
+
+        chunks: list[np.ndarray] = []
+        start = 0
+        total = len(samples)
+
+        while start < total:
+            remaining = total - start
+            if remaining <= max_chunk:
+                chunks.append(samples[start:])
+                break
+
+            search_start = start + min_search
+            search_end = start + max_chunk
+            best_rms = float("inf")
+            best_cut = search_end
+
+            for pos in range(search_start, search_end - frame_len + 1, frame_len):
+                frame = samples[pos : pos + frame_len]
+                rms = float(np.sqrt(np.mean(frame * frame)))
+                if rms < best_rms:
+                    best_rms = rms
+                    best_cut = pos + frame_len
+
+            if best_rms < CHUNK_PAUSE_RMS_THRESHOLD:
+                chunks.append(samples[start:best_cut])
+                start = best_cut
+            else:
+                chunks.append(samples[start:search_end])
+                start = max(start + 1, search_end - overlap)
+
+        return chunks
+
     def _sync_decode(self, samples: np.ndarray, sample_rate: int) -> str:
         """Execute synchronous stream decoding under lock."""
         with self._lock:
             stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, samples)
             self._recognizer.decode_stream(stream)
-            raw_text = stream.result.text.strip()
-            return _apply_domain_lexicon_corrections(raw_text)
+            return stream.result.text.strip()
 
     async def transcribe(
         self, audio_bytes: bytes, sample_rate: int = 16000
@@ -142,34 +222,34 @@ class SherpaWhisperAdapter(ISpeechToTextEngine):
         if not audio_bytes:
             return TranscriptionResult(text="", confidence=0.0, duration_ms=0.0)
 
-        t_start = time.perf_counter()
-
-        # Ingest pure 16-bit signed PCM frames directly into float32 array in [-1.0, 1.0]
-        samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-
-        raw_duration_ms = (
-            (len(samples) / float(sample_rate)) * 1000.0 if sample_rate > 0 else 0.0
+        # Offload PCM decoding, resampling, and normalization outside self._lock
+        samples, target_sample_rate, raw_duration_ms = await asyncio.to_thread(
+            self._preprocess_audio, audio_bytes, sample_rate
         )
+        if len(samples) == 0:
+            return TranscriptionResult(text="", confidence=0.0, duration_ms=0.0)
 
-        # Fast linear resampling if sample_rate is not 16,000 Hz
-        target_sample_rate = sample_rate
-        if sample_rate != 16000 and sample_rate > 0 and len(samples) > 0:
-            target_len = max(1, int(round(len(samples) * 16000.0 / float(sample_rate))))
-            orig_idx = np.linspace(0.0, len(samples) - 1, target_len, dtype=np.float32)
-            samples = np.interp(
-                orig_idx, np.arange(len(samples), dtype=np.float32), samples
-            ).astype(np.float32)
-            target_sample_rate = 16000
-
-        # DC offset removal and peak gain adjustment
-        if len(samples) > 0:
-            samples = samples - float(np.mean(samples))
-            peak = float(np.max(np.abs(samples)))
-            if 0.015 <= peak < 0.85:
-                samples = (samples * (0.89 / peak)).astype(np.float32)
-
-        # Offload sync ONNX decoding to worker thread
-        text = await asyncio.to_thread(self._sync_decode, samples, target_sample_rate)
+        max_single_pass = int(MAX_SINGLE_PASS_SECONDS * target_sample_rate)
+        if target_sample_rate <= 0 or len(samples) <= max_single_pass:
+            raw_text = await asyncio.to_thread(
+                self._sync_decode, samples, target_sample_rate
+            )
+            text = _apply_domain_lexicon_corrections(raw_text)
+        else:
+            chunks = self._split_audio_chunks(samples, target_sample_rate)
+            parts: list[str] = []
+            for chunk in chunks:
+                if len(chunk) == 0:
+                    continue
+                rms = float(np.sqrt(np.mean(chunk * chunk)))
+                if rms < SILENCE_RMS_FLOOR:
+                    continue
+                part = await asyncio.to_thread(
+                    self._sync_decode, chunk, target_sample_rate
+                )
+                if part:
+                    parts.append(part)
+            text = _apply_domain_lexicon_corrections(" ".join(parts))
 
         return TranscriptionResult(
             text=text,

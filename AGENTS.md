@@ -52,6 +52,7 @@ Read topic docs only when the task needs them.
 - Independent review when a change crosses components or modifies existing tests, init.sh, or any feature's verification: a fresh-context reviewer reruns `--feature`; log `review: pass|fail` and who reviewed in progress.md.
 - Discard only via `git restore -- <files>` of this feature, only if those files were clean at the start; never `git reset --hard` or `git checkout .`.
 - Same review feedback twice: add a check to `VERIFY_CMD` instead of repeating the comment.
+- **Documentation Sync on Commit:** Whenever a commit is requested, update the project documentation (`README.md`, `AGENTS.md`) to reflect the current implemented functionality. Do NOT include plans, proposals, or audits — only documentation of current, live functionality.
 
 ## Definition of Done
 

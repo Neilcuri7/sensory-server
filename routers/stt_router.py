@@ -20,6 +20,8 @@ from domain.ports.speech_to_text import ISpeechToTextEngine
 logger = logging.getLogger("Sensory.STT")
 router = APIRouter()
 
+MAX_AUDIO_DURATION_SEC = 90.0
+
 _default_engine: Optional[ISpeechToTextEngine] = None
 
 
@@ -60,6 +62,21 @@ def _extract_pcm_and_sample_rate(audio_bytes: bytes) -> tuple[bytes, int]:
     return audio_bytes, 16000
 
 
+def _validate_audio_duration(pcm_bytes: bytes, sample_rate: int) -> None:
+    """Reject audio exceeding MAX_AUDIO_DURATION_SEC with HTTP 413."""
+    if sample_rate <= 0:
+        return
+    duration_sec = (len(pcm_bytes) // 2) / float(sample_rate)
+    if duration_sec > MAX_AUDIO_DURATION_SEC:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Audio duration ({duration_sec:.1f}s) exceeds maximum allowed "
+                f"limit of {MAX_AUDIO_DURATION_SEC:.0f}s."
+            ),
+        )
+
+
 class TranscriptionResponse(BaseModel):
     text: str
 
@@ -88,6 +105,7 @@ async def transcribe_audio(
         raise HTTPException(status_code=503, detail="STT model not loaded or unavailable")
 
     pcm_bytes, sample_rate = _extract_pcm_and_sample_rate(audio_bytes)
+    _validate_audio_duration(pcm_bytes, sample_rate)
 
     try:
         result = await engine.transcribe(pcm_bytes, sample_rate=sample_rate)
@@ -146,6 +164,7 @@ async def transcribe_json(req: STTJsonRequest, request: Request):
 
     pcm_bytes, sr = _extract_pcm_and_sample_rate(audio_bytes)
     sample_rate = sr if sr != 16000 or audio_bytes[:4] == b"RIFF" else (req.sample_rate or 16000)
+    _validate_audio_duration(pcm_bytes, sample_rate)
 
     try:
         result = await engine.transcribe(pcm_bytes, sample_rate=sample_rate)

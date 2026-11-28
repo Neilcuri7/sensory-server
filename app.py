@@ -56,12 +56,29 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         return response
 
 
+def resolve_cpu_threads() -> int:
+    """Parse SENSORY_CPU_THREADS safely, clamped >= 1, defaulting to min(4, cpu_count or 2)."""
+    default_threads = min(4, os.cpu_count() or 2)
+    raw = os.getenv("SENSORY_CPU_THREADS")
+    if raw is None or not raw.strip():
+        return default_threads
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        logger.warning(
+            "Invalid SENSORY_CPU_THREADS=%r; falling back to %d",
+            raw,
+            default_threads,
+        )
+        return default_threads
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Sensory Server iniciando en puerto 8888...")
 
     tts_engine = PiperEngine()
-    stt_engine = SherpaWhisperAdapter()
+    stt_engine = SherpaWhisperAdapter(num_threads=resolve_cpu_threads())
 
     app.state.tts_engine = tts_engine
     app.state.stt_engine = stt_engine
