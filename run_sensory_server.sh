@@ -10,6 +10,14 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+if [ -z "${IN_NIX_SHELL:-}" ] && [ -f "$DIR/shell.nix" ] && command -v nix-shell >/dev/null 2>&1; then
+  quoted_args=""
+  if [ $# -gt 0 ]; then
+    printf -v quoted_args '%q ' "$@"
+  fi
+  exec nix-shell "$DIR/shell.nix" --run "exec '$DIR/run_sensory_server.sh' ${quoted_args}"
+fi
+
 TIER="${SENSORY_TIER:-full}"
 WITH_RVC=false
 REMAINING_ARGS=()
