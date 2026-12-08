@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Optional
@@ -27,6 +28,7 @@ logger = logging.getLogger("Sensory.PiperEngine")
 
 # Module-level lock guarding the C-level libespeak-ng mutable phonemizer state
 _phonemizer_lock = threading.Lock()
+_VRM_TAG_RE = re.compile(r"\[(expr|gesture):[a-zA-Z0-9_\-]+\]", re.IGNORECASE)
 
 DEFAULT_MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -131,8 +133,11 @@ class PiperEngine(ITextToSpeechEngine):
 
     def _phonemize(self, text: str) -> list[list[str]]:
         """Phase 1: Serialized text-to-phonemes step protected by process-level lock."""
+        clean_text = re.sub(r"\s+", " ", _VRM_TAG_RE.sub(" ", text)).strip()
+        if not clean_text:
+            return []
         with _phonemizer_lock:
-            return self._voice.phonemize(text)
+            return self._voice.phonemize(clean_text)
 
     def _synthesize_waveform(
         self,

@@ -161,3 +161,23 @@ def test_piper_engine_abort_cancellation(piper_engine: PiperEngine):
         assert gen_id not in piper_engine._active_tasks
 
     asyncio.run(_test())
+
+
+def test_piper_engine_phonemize_strips_vrm_tags_defense_in_depth():
+    """Defense-in-depth: _phonemize strips [expr:...] and [gesture:...] tags before libespeak."""
+    from unittest.mock import MagicMock
+
+    mock_voice = MagicMock()
+    mock_voice.session = object()
+    mock_voice.phonemize.return_value = [["h", "o", "l", "a"]]
+
+    engine = PiperEngine(voice=mock_voice)
+
+    phonemes = engine._phonemize("[expr:happy] Hola [gesture:wave] mundo.")
+    assert phonemes == [["h", "o", "l", "a"]]
+    mock_voice.phonemize.assert_called_once_with("Hola mundo.")
+
+    mock_voice.phonemize.reset_mock()
+    empty_phonemes = engine._phonemize("[expr:sad] [gesture:nod]")
+    assert empty_phonemes == []
+    mock_voice.phonemize.assert_not_called()
