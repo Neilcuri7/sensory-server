@@ -10,37 +10,31 @@
 | Módulo | Motor / Backend | Endpoint REST | Descripción |
 | :--- | :--- | :--- | :--- |
 | **STT** | Sherpa-ONNX / Whisper-Base | `POST /v1/audio/transcriptions`<br/>`POST /v1/audio/transcribe-json`<br/>`POST /stt` | Transcripción OpenAI-compatible con `SENSORY_CPU_THREADS` configurable, chunking automático por pausas para audios $>28\text{ s}$ (límite de seguridad $90\text{ s}$, HTTP `413`) y preprocesamiento fuera del event loop. |
-| **TTS** | Kokoro ONNX / Piper ONNX | `POST /v1/audio/speech`<br/>`POST /tts`<br/>`GET /v1/audio/voices` | Síntesis neural local con voice blending, OLA pitch shift y soft-limiting. |
+| **TTS** | Piper ONNX (default) + Kokoro ONNX (opcional, carga diferida) | `POST /v1/audio/speech`<br/>`POST /tts`<br/>`GET /v1/audio/voices` | `PiperEngine` (`piper_f`, 22,050 Hz) como motor por defecto ultrarrápido en CPU. Si existen `models/kokoro/{kokoro-v1.0.int8.onnx,voices-v1.0.bin}` y `kokoro-onnx`, expone `kokoro_anime` (`KokoroEngine`, 24,000 Hz, mezcla `70% ef_dora + 30% jf_alpha`) con inicialización lazy al primer uso. |
 | **Visión** | Qwen2-VL / RapidOCR UI Grounding | `POST /v1/vision/inspect`<br/>`POST /v1/vision/locate-ui` | Inspección visual de capturas y localización de elementos de interfaz. |
 | **OCR** | RapidOCR (ONNX Runtime) | `POST /v1/ocr/image`<br/>`POST /v1/ocr/base64` | Extracción de texto y bounding boxes `[xmin, ymin, xmax, ymax]` en $<30\text{ ms}$. |
-| **Health** | Diagnóstico en tiempo real | `GET /health` | Estado del servicio, salud de modelos cargados y tier activo. |
+| **Health** | Diagnóstico en tiempo real | `GET /health` | Estado del servicio, motor TTS activo y disponibilidad de modelos (`stt`, `piper`, `kokoro`, `tts`). |
 
 ---
 
-## Tiers de Hardware y Aprovisionamiento
+## Motores TTS y Aprovisionamiento
 
-Sensory Hub permite seleccionar el nivel de modelos y consumo de recursos según la capacidad del dispositivo:
-
-| Nivel | Modelos Incluidos | Tamaño | Hardware Recomendado | Comportamiento |
+| Motor | Voz / ID | Sample Rate | Requisitos | Comportamiento |
 | :--- | :--- | :--- | :--- | :--- |
-| **`light`** | Whisper Base STT + Piper TTS (Voz femenina española) | ~185 MB | CPU de bajo consumo, laptops sin GPU dedicada, entornos limitados en RAM. | Enrutamiento automático ultrarrápido a Piper (<80ms en CPU, 0 RAM overhead). Omite Kokoro sin advertencias. |
-| **`full`** | Whisper Base STT + Piper TTS + **Kokoro v1.0 ONNX** (Español Anime) | ~300 MB | CPUs potentes (Intel Core i7 14th Gen+) o GPUs NVIDIA (6 GB+ VRAM). | Activa síntesis Kokoro con voice blending neural (`ef_dora` + `jf_alpha`), OLA pitch shift y concurrencia multi-hilo. |
+| **`PiperEngine`** *(por defecto)* | `piper_f` (español femenino) | 22,050 Hz | Pesos Piper ONNX en `models/piper/` | Cargado al arranque. Síntesis local ultrarrápida en CPU con baja latencia y mínimo consumo de RAM. |
+| **`KokoroEngine`** *(opcional, lazy)* | `kokoro_anime` (`70% ef_dora + 30% jf_alpha`) | 24,000 Hz | Paquete `kokoro-onnx` instalado + `models/kokoro/kokoro-v1.0.int8.onnx` y `models/kokoro/voices-v1.0.bin` | Detección automática por presencia de archivos y dependencia; se inicializa de forma diferida (lazy) solo al solicitar `kokoro_anime`, sin coste de RAM en arranque. |
 
 ---
 
 ## Inicio Rápido
 
-### 1. Descargar Pesos de Modelos por Tier
+### 1. Descargar Pesos de Modelos
 
 ```bash
-# Para entornos ligeros / solo CPU:
-./download_models.sh --tier light
-
-# Para máxima calidad con voz neuronal Kokoro:
-./download_models.sh --tier full
+./download_models.sh
 ```
 
-*(También soporta `--tier all` para descargar la totalidad de los modelos disponibles).*
+Para habilitar además la voz opcional `kokoro_anime`, instala `kokoro-onnx` y coloca los pesos `kokoro-v1.0.int8.onnx` y `voices-v1.0.bin` en `models/kokoro/`.
 
 ---
 
@@ -48,19 +42,12 @@ Sensory Hub permite seleccionar el nivel de modelos y consumo de recursos según
 
 #### Opción A: Con el Script de Arranque (Recomendado)
 ```bash
-# Ejecución en tier ligero con soporte RVC Anime:
-./run_sensory_server.sh --tier light --with-rvc
-
-# O ejecución básica en tier ligero:
-./run_sensory_server.sh --tier light
-
-# Ejecución en tier completo:
-./run_sensory_server.sh --tier full
+./run_sensory_server.sh
 ```
 
 #### Opción B: Con Nix (NixOS / Linux)
 ```bash
-nix-shell --run "./run_sensory_server.sh --tier light --with-rvc"
+nix-shell --run "./run_sensory_server.sh"
 ```
 
 #### Opción C: Con Entorno Virtual Python
@@ -69,7 +56,6 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-export SENSORY_TIER=full
 python app.py
 ```
 
@@ -81,21 +67,17 @@ docker run -d -p 8888:8888 --name sensory-hub-server sensory-hub-server
 
 ---
 
-## Características Avanzadas del Pipeline de Audio
+## Características del Pipeline de Audio
 
-1. **Voice Blending Neuronal (Kokoro ONNX):**
-   - Interpolación en espacio latente: 70% `ef_dora` (español nativo con fonética y prosodia correcta) + 30% `jf_alpha` (timbre dulce).
-   - Elimina la "traba de lengua" y las caídas fonéticas translingües.
-2. **Pitch Shifting OLA (Windowed Overlap-Add):**
-   - Modifica el tono mediante ventana Hann preservando de forma exacta la duración temporal del audio (`len(output) == len(samples)` en $<10\text{ ms}$).
-   - Cero aceleración de cinta ni efecto ardilla.
-3. **Soft-Limiting Anti-Clipping:**
-   - Normalización suave de picos transitorios cuando $\text{peak} > 0.98$, previniendo distorsión armónica digital en consonantes oclusivas (`p`, `t`, `k`).
-4. **Concurrencia Segura y Afinidad de CPU:**
-   - Concurrencia real sin bloqueos globales para inferencias neuronales ONNX.
-   - Aislamiento de exclusión mutua para librerías C no reentrantes (`libespeak-ng` / Piper).
-   - Limitación de hilos intra-op a 4 núcleos para garantizar afinidad con P-Cores en procesadores de arquitectura híbrida.
-   - Detección elástica de proveedores CUDA configurada para evitar sobreasignación de VRAM en GPUs de 6 GB (`kSameAsRequested`).
+1. **Síntesis por Defecto con Piper ONNX (`piper_f`, 22,050 Hz):**
+   - Respuestas PCM 16-bit con encabezado `Content-Type: audio/pcm; rate=22050` y `X-TTS-Sample-Rate: 22050`.
+   - Aislamiento de exclusión mutua para llamadas no reentrantes de `libespeak-ng` / Piper.
+2. **Voice Blending Neuronal Opcional con Kokoro ONNX (`kokoro_anime`, 24,000 Hz):**
+   - Carga diferida (`KokoroEngine`) cuando `kokoro-onnx` y `models/kokoro/{kokoro-v1.0.int8.onnx,voices-v1.0.bin}` están presentes.
+   - Interpolación en espacio latente: `70% ef_dora` (español nativo) + `30% jf_alpha` (timbre suave), entregando PCM 16-bit a `24000` Hz (`Content-Type: audio/pcm; rate=24000`).
+3. **Concurrencia Segura y Control de Hilos CPU:**
+   - Número de hilos configurable mediante `SENSORY_CPU_THREADS` (por defecto `min(4, os.cpu_count() or 2)`).
+   - Cancelación inmediata de síntesis activa vía `POST /v1/audio/speech/abort` (y compatibilidad `POST /tts/abort`).
 
 ---
 
@@ -105,21 +87,24 @@ docker run -d -p 8888:8888 --name sensory-hub-server sensory-hub-server
 curl http://localhost:8888/health
 ```
 
-Respuesta esperada en `full` tier:
+Respuesta esperada:
 ```json
 {
-  "status": "healthy",
+  "status": "ok",
   "service": "sensory-hub",
-  "tier": "full",
+  "active_engine": "piper",
+  "stt_ready": true,
+  "tts_ready": true,
   "port": 8888,
   "models": {
     "stt": true,
+    "piper": true,
     "kokoro": true,
-    "piper": true
+    "tts": true
   },
   "modules": {
     "stt": "Sherpa-ONNX / Whisper-Base",
-    "tts": "Kokoro ONNX / Piper ONNX (100% Local Female Voices)",
+    "tts": "Piper ONNX (100% Local Female Voice)",
     "vision": "RapidOCR ONNX UI Grounding",
     "ocr": "RapidOCR ONNX"
   }

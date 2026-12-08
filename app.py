@@ -18,10 +18,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from adapters.stt.sherpa_whisper import SherpaWhisperAdapter
+from adapters.tts.kokoro_engine import KokoroEngine
 from adapters.tts.piper_engine import PiperEngine
 from routers.ocr_router import router as ocr_router
 from routers.stt_router import get_stt_engine, router as stt_router, set_stt_engine
-from routers.tts_router import get_tts_engine, router as tts_router, set_tts_engine
+from routers.tts_router import (
+    get_tts_engine,
+    router as tts_router,
+    set_kokoro_engine,
+    set_tts_engine,
+)
 from routers.vision_router import router as vision_router
 
 log_level_name = os.getenv("SENSORY_LOG_LEVEL", os.getenv("AOI_SENSORY_LOG_LEVEL", "INFO")).upper()
@@ -81,12 +87,15 @@ async def lifespan(app: FastAPI):
     stt_engine = SherpaWhisperAdapter(num_threads=resolve_cpu_threads())
 
     app.state.tts_engine = tts_engine
+    app.state.kokoro_engine = None
     app.state.stt_engine = stt_engine
     set_tts_engine(tts_engine)
+    set_kokoro_engine(None)
     set_stt_engine(stt_engine)
 
     logger.info(
-        f"Motores cargados: TTS (Piper) ready={tts_engine.is_ready()}, "
+        f"Motores cargados: TTS (Piper default) ready={tts_engine.is_ready()}, "
+        f"Kokoro available={KokoroEngine.is_available()} (lazy), "
         f"STT (Sherpa/Whisper) ready={stt_engine.is_ready()}"
     )
     yield
@@ -159,6 +168,7 @@ async def health_check(request: Request):
         "models": {
             "stt": stt_ready,
             "piper": tts_ready,
+            "kokoro": KokoroEngine.is_available(),
             "tts": tts_ready,
         },
         "modules": {
